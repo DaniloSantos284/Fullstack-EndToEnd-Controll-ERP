@@ -4,6 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
+    "test:ci": "pnpm --dir backend test:ci",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "keywords": [],
