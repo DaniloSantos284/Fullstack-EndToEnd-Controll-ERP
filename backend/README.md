@@ -4,9 +4,9 @@ Serviço HTTP de estoque em Express e TypeScript. Ele é executado como processo
 
 ## Pré-requisitos
 
-- Node.js 22 LTS, versão `>=22.13.0 <23` (na raiz do repositório, `nvm use` lê `.nvmrc`; Dockerfile e CI selecionam a mesma linha 22 explicitamente).
+- Node.js 22.23.5 LTS, dentro do intervalo `>=22.13.0 <23` (na raiz do repositório, `nvm use` lê `.nvmrc`; Dockerfile e CI fixam o mesmo patch por digest).
 - Corepack habilitado para usar pnpm 12.14.0.
-- MySQL 9.7 para execução fora do Docker, ou Docker Engine com Compose para subir o ambiente descartável. Os overlays 8.0/8.4 são destinados apenas à manutenção de cópias de volumes; consulte a documentação de operação antes de usá-los.
+- MySQL 9.7.4 para execução fora do Docker, ou Docker Engine com Compose para subir o ambiente descartável. Os overlays 8.0/8.4 são destinados apenas à manutenção de cópias de volumes; consulte a documentação de operação antes de usá-los.
 
 Na primeira instalação:
 
@@ -56,12 +56,12 @@ Para subir o MySQL local e disponibilizá-lo para o processo Node:
 ```bash
 cd ..
 cp .env.example .env
-# Defina DB_ROOT_PASSWORD e DB_PASSWORD no .env.
+# Defina DB_ROOT_PASSWORD, DB_PASSWORD e DB_MIGRATION_PASSWORD no .env.
 docker compose -f docker-compose.yml -f docker-compose.db-port.yml up -d --build --wait
 cd backend
 ```
 
-Um volume novo recebe `db/init.sql`. Em um volume criado antes do hardening, o serviço `migrate` aplica `001_harden_inventory` uma vez, após validar e reconciliar o saldo com o histórico. Execuções concorrentes são serializadas por uma trava nomeada mantida na mesma sessão MySQL; a segunda relê o marker e encerra sem reaplicar o DDL. Após uma queda antes do marker, o runner registra a recuperação somente se schema e dados já satisfizerem os invariantes finais; um estado parcial falha fechado para reparo/restauração manual. O tempo máximo de espera é 120 segundos (`MYSQL_MIGRATION_LOCK_TIMEOUT`). Faça backup antes de migrar qualquer volume relevante: DDL MySQL não é transacional.
+Um volume novo recebe `db/init.sql` com o baseline checksummed de `001_harden_inventory` e `002_schema_history_integrity`. Em volume criado antes do hardening, o serviço `migrate` preserva o adapter seguro de 001 e então aplica 002 sem reaplicar 001. O executor descobre migrations `NNN_descricao.sql`, valida a sequência e todos os SHA-256 gravados antes de DDL pendente. Execuções concorrentes são serializadas por uma trava nomeada mantida na mesma sessão MySQL; checksum divergente, history incompleto ou DDL parcial falha fechado. Após queda antes do marker, a recuperação só ocorre se o verificador confirmar o estado final. O tempo máximo de espera é 120 segundos (`MYSQL_MIGRATION_LOCK_TIMEOUT`). Faça backup restaurável antes de migrar volume relevante: DDL MySQL não é transacional e não há rollback automático.
 
 Para executar somente a migração contra um banco já iniciado pelo Compose:
 
@@ -94,7 +94,7 @@ cd ..
 docker compose -f docker-compose.yml -f docker-compose.gateway.yml up --build --wait
 ```
 
-Esse comando requer `DB_ROOT_PASSWORD`, `DB_PASSWORD`, `JWT_ISSUER`, `JWT_AUDIENCE`, `JWT_JWKS_URL`, `PUBLIC_HOSTNAME`, `TLS_CERT_PATH` e `TLS_KEY_PATH` no `.env`. O gateway expõe apenas `/api/`; liveness, readiness e `/internal/auth/verify` permanecem na rede privada. Não combine o overlay `docker-compose.local.yml` com o gateway público.
+Esse comando requer `DB_ROOT_PASSWORD`, `DB_PASSWORD`, `DB_MIGRATION_PASSWORD`, `JWT_ISSUER`, `JWT_AUDIENCE`, `JWT_JWKS_URL`, `PUBLIC_HOSTNAME`, `TLS_CERT_PATH` e `TLS_KEY_PATH` no `.env`. O gateway expõe apenas `/api/`; liveness, readiness e `/internal/auth/verify` permanecem na rede privada. Não combine o overlay `docker-compose.local.yml` com o gateway público.
 
 ## Testes e validações
 
@@ -118,7 +118,7 @@ NODE_ENV=test DB_HOST=127.0.0.1 PORT_DB=3307 \
   corepack pnpm test:integration
 ```
 
-O teste de integração verifica concorrência de saída, rollback, paginação e preço contra o banco real. A CI também recria um schema anterior à migração, exercita normal/rerun/failpoint/timeout e dois runners concorrentes de `001_harden_inventory`, então verifica marker e saldo reconciliado antes desse teste.
+O teste de integração verifica concorrência de saída, rollback, paginação e preço contra o banco real. A CI também prova que o usuário runtime não executa DDL nem escreve history, rejeita roles herdadas no provisioning, recria schema anterior à migration, exercita bootstrap, bridge 001→002, rerun, checksum, failpoint, timeout e runners concorrentes, então verifica history e saldo reconciliado antes desse teste.
 
 O gateway tem E2E próprio no overlay `docker-compose.gateway-test.yml`. Ele deve rodar em Docker porque o executor precisa alcançar o hostname interno `gateway`; a CI é a referência. Em um host Docker, gere certificados temporários e execute:
 

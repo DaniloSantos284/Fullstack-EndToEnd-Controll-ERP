@@ -2,7 +2,7 @@
 
 - [`backend/`](backend/codemap.md): API TypeScript, camadas, Jest e Supertest.
 - [`db/init.sql`](db/init.sql): schema de um volume MySQL novo; inclui constraints e registra a versão inicial.
-- [`db/migrations/`](db/migrations/): migração `001_harden_inventory.sql` e executor para volumes existentes.
+- [`db/migrations/`](db/migrations/): executor checksummed, adapter seguro da `001_harden_inventory` e bridge `002_schema_history_integrity` para volumes existentes.
 - [`docker-compose.yml`](docker-compose.yml): MySQL, migração e API; sem portas de aplicação ou banco no host.
 - [`docker-compose.local.yml`](docker-compose.local.yml): publicação de desenvolvimento da API em loopback.
 - [`docker-compose.gateway.yml`](docker-compose.gateway.yml): Nginx público com TLS e `auth_request` contra a verificação JWT interna.

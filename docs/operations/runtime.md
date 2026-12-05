@@ -2,9 +2,9 @@
 
 ## Ambientes e comandos
 
-Use Node 22 LTS, no intervalo `>=22.13.0 <23` declarado pelo backend; `.nvmrc` seleciona a linha 22 para desenvolvimento, e Dockerfile/CI selecionam a mesma linha explicitamente. Use pnpm 12.14.0 via Corepack. Em `backend/`, execute `corepack pnpm install --frozen-lockfile`, `corepack pnpm lint`, `corepack pnpm test:typecheck`, `corepack pnpm test:ci`, `corepack pnpm build`, `corepack pnpm audit --audit-level=high` e `corepack pnpm audit --prod --audit-level=high`. Jest exige globalmente 75% branches, 90% statements/lines e 95% functions. `corepack pnpm test:integration` precisa de um MySQL descartável com o schema inicializado e variáveis `DB_*`.
+Use Node 22.23.5 LTS (o backend aceita `>=22.13.0 <23`); `.nvmrc`, Dockerfile e CI selecionam o mesmo patch. Use pnpm 12.14.0 via Corepack. Em `backend/`, execute `corepack pnpm install --frozen-lockfile`, `corepack pnpm lint`, `corepack pnpm test:typecheck`, `corepack pnpm test:ci`, `corepack pnpm build`, `corepack pnpm audit --audit-level=high` e `corepack pnpm audit --prod --audit-level=high`. Jest exige globalmente 75% branches, 90% statements/lines e 95% functions. `corepack pnpm test:integration` precisa de um MySQL descartável com o schema inicializado e variáveis `DB_*`.
 
-Na raiz, copie `.env.example` para `.env`, defina `DB_ROOT_PASSWORD` e `DB_PASSWORD` com valores privados e inicie o desenvolvimento:
+Na raiz, copie `.env.example` para `.env`, defina `DB_ROOT_PASSWORD`, `DB_PASSWORD` e `DB_MIGRATION_PASSWORD` com valores privados e inicie o desenvolvimento:
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.local.yml up --build --wait
@@ -20,7 +20,8 @@ Para executar `pnpm --dir backend dev` fora do container, use um MySQL acessíve
 | --- | --- |
 | `NODE_ENV` | `development`, `test` ou `production`. |
 | `PORT` | Porta HTTP interna; 3333 no processo local e 4000 na imagem/Compose. |
-| `DB_HOST`, `PORT_DB`, `DB_USER`, `DB_PASSWORD`, `DB_DATABASE` | Conexão MySQL; no Compose, host `db` e porta interna `3306`. |
+| `DB_HOST`, `PORT_DB`, `DB_USER`, `DB_PASSWORD`, `DB_DATABASE` | Conexão MySQL da API; no Compose, host `db` e porta interna `3306`. |
+| `DB_MIGRATION_USER`, `DB_MIGRATION_PASSWORD` | Credencial exclusiva do serviço one-shot `migrate`; não é encaminhada à API. |
 | `DB_CONNECTION_LIMIT` | Máximo de conexões do pool; padrão 10. |
 | `JSON_BODY_LIMIT_KB` | Limite do corpo JSON; padrão 64 KiB. Com o overlay público, o mesmo valor é aplicado pelo Nginx. |
 | `RATE_LIMIT_WINDOW_MS`, `RATE_LIMIT_MAX_REQUESTS` | Limite por IP na instância; padrão 60 s / 100. |
@@ -29,9 +30,20 @@ Para executar `pnpm --dir backend dev` fora do container, use um MySQL acessíve
 | `JWT_ISSUER`, `JWT_AUDIENCE`, `JWT_JWKS_URL` | Exigidos juntos para validar JWT no endpoint interno; URL JWKS deve ser HTTPS em produção. |
 | `JWT_READ_SCOPE`, `JWT_WRITE_SCOPE` | Escopos esperados; padrões `inventory:read` e `inventory:write`. |
 
-O Compose exige `DB_ROOT_PASSWORD` e `DB_PASSWORD` não vazios; a senha root não é fornecida à API. `DB_PUBLISHED_PORT` só vale no overlay opcional e não altera `PORT_DB=3306` dentro da rede Docker. `dotenv/config` lê `.env` do diretório de trabalho quando o backend roda fora do Compose.
+O Compose exige `DB_ROOT_PASSWORD`, `DB_PASSWORD` e `DB_MIGRATION_PASSWORD` não vazios. No volume novo, `db/bootstrap/001-provision-application-users.sh` cria `DB_USER` com DML apenas em `products` e `stock_movements`, e `DB_MIGRATION_USER` com DML/DDL somente em `DB_DATABASE`; a API não acessa `schema_migrations`. Root e a senha de migration não são fornecidos à API. Senhas de bootstrap devem ser ASCII imprimível sem barra invertida, para que o script possa citá-las de modo seguro sem registrá-las. Para banco existente ou rotação, execute `db/provisioning/provision-application-users.sh` com credenciais administrativas injetadas por um cofre; o procedimento é idempotente, não imprime segredos e falha se alguma conta tiver roles herdadas. `DB_PUBLISHED_PORT` só vale no overlay opcional e não altera `PORT_DB=3306` dentro da rede Docker.
 
-O serviço `migrate` mantém uma trava nomeada do MySQL na mesma sessão durante a consulta do marker, a migration, a verificação do schema/dados e a gravação do marker. Assim, dois runners contra o mesmo banco se serializam; o segundo relê o marker após obter a trava. O timeout padrão é 120 segundos (`MYSQL_MIGRATION_LOCK_TIMEOUT`). Se o SQL tiver concluído antes de uma queda sem marker, o runner verifica os invariantes finais e registra a recuperação. Um estado parcialmente alterado que não seja nem legado compatível nem final verificado falha fechado e exige reparo/restauração manual. Isso não torna o DDL transacional: mantenha backup testado antes de executar a migration.
+Para banco existente, faça backup/restauração em cópia descartável e injete as variáveis pelo gerenciador de segredos antes de executar o procedimento (não cole senhas no histórico do shell):
+
+```sh
+MYSQL_ADMIN_USER=<admin> MYSQL_ADMIN_PASSWORD=<admin-secret> \
+DB_DATABASE=stockdb DB_USER=stock_user DB_PASSWORD=<runtime-secret> \
+DB_MIGRATION_USER=stock_migrator DB_MIGRATION_PASSWORD=<deploy-secret> \
+sh db/provisioning/provision-application-users.sh
+```
+
+O administrador usado nesse passo pode criar/alterar usuários e grants no schema da aplicação e consultar `mysql.role_edges`; ele não é uma variável da API nem do serviço `migrate`. Remova manualmente quaisquer roles herdadas antes de repetir o procedimento.
+
+O serviço `migrate` mantém uma trava nomeada do MySQL na mesma sessão durante leitura integral de history, checksum, migration, verificação e gravação do marker. Assim, dois runners contra o mesmo banco se serializam; o segundo relê o history após obter a trava. O timeout padrão é 120 segundos (`MYSQL_MIGRATION_LOCK_TIMEOUT`, inteiro positivo). Se o SQL tiver concluído antes de uma queda sem marker, o runner verifica os invariantes finais e registra a recuperação; checksum divergente, history incompleto ou estado parcialmente alterado falha fechado antes de DDL posterior e exige reparo/restauração manual. Isso não torna o DDL transacional: mantenha backup testado antes de executar a migration.
 
 ## Manutenção de versões MySQL
 
@@ -61,6 +73,6 @@ Logs são linhas JSON com evento, status, duração e ID de requisição. Não i
 
 ## CI
 
-O workflow `.github/workflows/backend-ci.yml` roda em Node 22 para push e pull request com permissão somente de leitura. Ele instala pelo lockfile, bloqueia vulnerabilidades `high`/`critical` no grafo completo e de produção, roda lint, build, typecheck, Jest e coverage; valida Nginx e os overlays Compose; recria schema legado, dispara dois runners de `001_harden_inventory`, confere o saldo reconciliado e roda a matriz real de migration (normal, rerun, failpoint antes do marker e timeout de lock) antes da integração MySQL.
+O workflow `.github/workflows/backend-ci.yml` roda em Node 22.23.5 para push e pull request com permissão somente de leitura. Ele constrói uma vez, via `docker buildx bake`, as candidatas `stock-api:$GITHUB_SHA` e `stock-gateway-tests:$GITHUB_SHA`; Compose as consome com `--no-build` em integração e E2E. MySQL, Node e Nginx são referências patch+digest; uma atualização de digest é um PR revisável que deve repetir a matriz Docker antes de promoção. A CI instala pelo lockfile, bloqueia vulnerabilidades `high`/`critical`, roda lint, build, typecheck, Jest e coverage; valida Nginx/Compose; prova que a conta runtime não cria tabela, executa o runner com a conta migrator e testa bootstrap, legado, rerun, failpoint, checksum e timeout reais. Em falha preserva cobertura e logs Compose como artefatos.
 
 Depois, a CI sobe o mesmo gateway público com certificado temporário e `docker-compose.gateway-test.yml`. O serviço interno `gateway-tests` cria chave/JWKS e tokens efêmeros, passa pelo Nginx e verifica `401`, `403`, `503`, assinatura inválida, encaminhamento `200` e remoção real do bearer antes da API. Ele usa JWKS HTTP somente dentro da rede descartável e com `NODE_ENV=test`; produção exige JWKS HTTPS. A execução verde da workflow é a evidência obrigatória dos gates Docker.

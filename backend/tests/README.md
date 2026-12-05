@@ -22,7 +22,7 @@ As suítes em `tests/unit/` exercitam invariantes de domínio, regras de estoque
 
 `tests/integration/mysql-stock.ts` não é carregado pelo Jest. Ele abre uma conexão MySQL real, verifica concorrência de saídas, rollback após falha de insert, paginação e preço; a CI também o executa depois de aplicar a migração em um schema legado.
 
-`../db/migrations/tests/migrate.sh` é a matriz real do runner de migration e roda dentro do container `migrate` na CI. Ela cobre aplicação normal, rerun, failpoint após o SQL e antes do marker, recuperação verificada e timeout da trava MySQL; o job também inicia dois runners normais em paralelo.
+`../db/migrations/tests/migrate.sh` é a matriz real do runner de migration e roda dentro do container `migrate` com a credencial de migrator na CI. Ela cobre bootstrap com history 001+002, legado, recusa de schema 001 com drift antes de DDL, bridge de marker 001, migration 003 descoberta sem editar o executor, rerun, checksum divergente antes de DDL pendente, failpoint após SQL/antes do marker, recuperação verificada e timeout da trava MySQL; o job também inicia dois runners normais em paralelo. Etapas separadas provam que a credencial runtime não cria tabela nem history e que provisioning rejeita role herdada.
 
 `tests/integration/nginx-gateway.ts` também não é carregado pelo Jest. O overlay `docker-compose.gateway-test.yml` executa-o dentro da rede Docker: ele cria JWKS e tokens efêmeros, percorre HTTPS Nginx e `auth_request`, e valida `503` sem JWKS, `401` para tokens inválidos, `403` para escopo insuficiente e `200` com escopo de leitura. Não há chaves privadas estáticas ou provedor externo.
 

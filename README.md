@@ -16,7 +16,7 @@ Pré-requisitos: Docker Engine com o plugin Compose v2 e OpenSSL. Em WSL2, habil
 
 ```bash
 cp .env.example .env
-# Edite .env e defina DB_ROOT_PASSWORD e DB_PASSWORD com valores privados.
+# Edite .env e defina DB_ROOT_PASSWORD, DB_PASSWORD e DB_MIGRATION_PASSWORD com valores privados.
 docker compose -f docker-compose.yml -f docker-compose.local.yml up --build --wait
 ```
 

@@ -20,6 +20,8 @@ jobs:
       DB_ROOT_PASSWORD: ci-root-only
       DB_USER: stock_user
       DB_PASSWORD: ci-app-only
+      DB_MIGRATION_USER: stock_migrator
+      DB_MIGRATION_PASSWORD: ci-migration-only
       DB_DATABASE: stockdb
       DB_PUBLISHED_PORT: '3307'
       PORT_APP: '4000'
@@ -31,6 +33,8 @@ jobs:
       FRONTEND_ORIGIN: https://app.example.test
       TLS_CERT_PATH: /tmp/ci-gateway.crt
       TLS_KEY_PATH: /tmp/ci-gateway.key
+      API_IMAGE: stock-api:${{ github.sha }}
+      GATEWAY_TESTS_IMAGE: stock-gateway-tests:${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -57,7 +61,7 @@ jobs:
           version: 12.14.0
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '22.23.5'
           cache: pnpm
           cache-dependency-path: backend/pnpm-lock.yaml
       - name: Install
@@ -70,6 +74,11 @@ jobs:
         run: pnpm --dir backend lint
       - name: Build
         run: pnpm --dir backend build
+      - uses: docker/setup-buildx-action@v3
+      - name: Build immutable backend candidates
+        run: docker buildx bake --load
+      - name: Inspect backend candidate metadata
+        run: docker image inspect "$API_IMAGE" "$GATEWAY_TESTS_IMAGE"
       - name: Typecheck
         run: pnpm --dir backend test:typecheck
       - name: Test
@@ -88,7 +97,7 @@ jobs:
             -e JSON_BODY_LIMIT_KB=64 \
             -v "$PWD/deploy/nginx/default.conf.template:/etc/nginx/templates/default.conf.template:ro" \
             -v "$cert_dir:/etc/nginx/tls:ro" \
-            --entrypoint /bin/sh nginx:stable-alpine -ec '
+            --entrypoint /bin/sh nginx:1.30.6-alpine3.24@sha256:583b7f2fce1cdb8da5ad5c39ebd3c33b98b87d493190e548bdee1fa8c619c311 -ec '
               envsubst "\$PUBLIC_HOSTNAME \$FRONTEND_ORIGIN \$JSON_BODY_LIMIT_KB" \
                 < /etc/nginx/templates/default.conf.template \
                 > /etc/nginx/conf.d/default.conf
@@ -110,6 +119,80 @@ jobs:
           docker compose -f docker-compose.yml -f docker-compose.gateway.yml -f docker-compose.gateway-test.yml config --quiet
       - name: Start disposable MySQL only
         run: docker compose -f docker-compose.yml -f docker-compose.db-port.yml up -d --wait --wait-timeout 120 db
+      - name: Verify application DB user cannot alter schema or migration history
+        shell: bash
+        run: |
+          permission_failures=0
+          if docker compose -f docker-compose.yml -f docker-compose.db-port.yml exec -T \
+            -e MYSQL_PWD="$DB_PASSWORD" db \
+            mysql --protocol=socket --user="$DB_USER" --database="$DB_DATABASE" \
+            --execute 'CREATE TABLE ci_application_user_ddl_probe (id INT);'; then
+            echo "::error::Application DB user unexpectedly created a table"
+            docker compose -f docker-compose.yml -f docker-compose.db-port.yml exec -T \
+              -e MYSQL_PWD="$DB_ROOT_PASSWORD" db \
+              mysql --protocol=socket --user=root --database="$DB_DATABASE" \
+              --execute 'DROP TABLE IF EXISTS ci_application_user_ddl_probe;' || true
+            permission_failures=1
+          fi
+          if docker compose -f docker-compose.yml -f docker-compose.db-port.yml exec -T \
+            -e MYSQL_PWD="$DB_PASSWORD" db \
+            mysql --protocol=socket --user="$DB_USER" --database="$DB_DATABASE" \
+            --execute "INSERT INTO schema_migrations (version, description, checksum, execution_ms) VALUES ('ci_forged_migration_history', 'CI forged migration history', REPEAT('0', 64), 0);"; then
+            echo "::error::Application DB user unexpectedly inserted migration history"
+            docker compose -f docker-compose.yml -f docker-compose.db-port.yml exec -T \
+              -e MYSQL_PWD="$DB_ROOT_PASSWORD" db \
+              mysql --protocol=socket --user=root --database="$DB_DATABASE" \
+              --execute "DELETE FROM schema_migrations WHERE version = 'ci_forged_migration_history';" || true
+            permission_failures=1
+          fi
+          if [ "$permission_failures" -ne 0 ]; then
+            exit 1
+          fi
+          echo "Application DB user DDL and migration-history writes were denied as expected"
+      - name: Verify provisioning rejects inherited application roles
+        shell: bash
+        run: |
+          probe_role='ci_application_inheritance_probe'
+          provision_log="$(mktemp)"
+          admin_mysql() {
+            docker compose -f docker-compose.yml -f docker-compose.db-port.yml exec -T \
+              -e MYSQL_PWD="$DB_ROOT_PASSWORD" db \
+              mysql --protocol=socket --user=root --database="$DB_DATABASE" "$@"
+          }
+          cleanup_probe_role() {
+            admin_mysql --execute "SET DEFAULT ROLE NONE TO '$DB_USER'@'%';" || true
+            admin_mysql --execute "REVOKE '$probe_role' FROM '$DB_USER'@'%';" || true
+            admin_mysql --execute "DROP ROLE IF EXISTS '$probe_role';" || true
+            rm -f "$provision_log"
+          }
+          trap cleanup_probe_role EXIT
+          admin_mysql --execute "
+            DROP ROLE IF EXISTS '$probe_role';
+            CREATE ROLE '$probe_role';
+            GRANT CREATE ON \`$DB_DATABASE\`.* TO '$probe_role';
+            GRANT '$probe_role' TO '$DB_USER'@'%';
+            SET DEFAULT ROLE '$probe_role' TO '$DB_USER'@'%';
+          "
+          if docker compose -f docker-compose.yml -f docker-compose.db-port.yml run --rm --no-deps \
+            --entrypoint /bin/sh \
+            -v "$PWD/db/provisioning/provision-application-users.sh:/provisioning/provision-application-users.sh:ro" \
+            -e MYSQL_HOST=db \
+            -e MYSQL_PORT=3306 \
+            -e MYSQL_ADMIN_USER=root \
+            -e MYSQL_ADMIN_PASSWORD="$DB_ROOT_PASSWORD" \
+            -e DB_DATABASE="$DB_DATABASE" \
+            -e DB_USER="$DB_USER" \
+            -e DB_PASSWORD="$DB_PASSWORD" \
+            -e DB_MIGRATION_USER="$DB_MIGRATION_USER" \
+            -e DB_MIGRATION_PASSWORD="$DB_MIGRATION_PASSWORD" \
+            migrate /provisioning/provision-application-users.sh > "$provision_log" 2>&1; then
+            echo "::error::Provisioning unexpectedly accepted inherited application roles"
+            exit 1
+          fi
+          if ! grep -Eqi 'role.*inherit|inherit.*role' "$provision_log"; then
+            echo "::error::Provisioning did not report the role-inheritance rejection"
+            exit 1
+          fi
       - name: Load legacy schema and stock history
         shell: bash
         run: |
@@ -147,11 +230,17 @@ jobs:
       - name: Verify migrated legacy inventory
         shell: bash
         run: |
-          migration_version="$(docker compose -f docker-compose.yml -f docker-compose.db-port.yml exec -T \
+          migration_history="$(docker compose -f docker-compose.yml -f docker-compose.db-port.yml exec -T \
             -e MYSQL_PWD="$DB_ROOT_PASSWORD" db \
             mysql --protocol=socket --user=root --database="$DB_DATABASE" --batch --skip-column-names \
-            --execute "SELECT version FROM schema_migrations WHERE version = '001_harden_inventory';")"
-          test "$migration_version" = '001_harden_inventory'
+            --execute "SELECT GROUP_CONCAT(CONCAT(version, ':', description, ':', checksum) ORDER BY version SEPARATOR ',') FROM schema_migrations;")"
+          expected_history='001_harden_inventory:harden inventory:fdb74b83bf531be6ad0e49d15a31c39c7a0cf68e41dcbc48aae7ea4677a5e89f,002_schema_history_integrity:schema history integrity:38c56418208f41c1db08b306188e2bb22c6aa099280a2d130f86f0ae8a6663c7'
+          test "$migration_history" = "$expected_history"
+          history_columns="$(docker compose -f docker-compose.yml -f docker-compose.db-port.yml exec -T \
+            -e MYSQL_PWD="$DB_ROOT_PASSWORD" db \
+            mysql --protocol=socket --user=root --database="$DB_DATABASE" --batch --skip-column-names \
+            --execute "SELECT GROUP_CONCAT(column_name ORDER BY ordinal_position SEPARATOR ',') FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'schema_migrations';")"
+          test "$history_columns" = 'version,description,checksum,applied_at,execution_ms'
           reconciled_quantity="$(docker compose -f docker-compose.yml -f docker-compose.db-port.yml exec -T \
             -e MYSQL_PWD="$DB_ROOT_PASSWORD" db \
             mysql --protocol=socket --user=root --database="$DB_DATABASE" --batch --skip-column-names \
@@ -163,12 +252,12 @@ jobs:
             --entrypoint /bin/sh \
             -e MYSQL_TEST_HOST=db \
             -e MYSQL_TEST_PORT=3306 \
-            -e MYSQL_TEST_USER="$DB_USER" \
-            -e MYSQL_TEST_PASSWORD="$DB_PASSWORD" \
+            -e MYSQL_TEST_USER="$DB_MIGRATION_USER" \
+            -e MYSQL_TEST_PASSWORD="$DB_MIGRATION_PASSWORD" \
             -e MYSQL_TEST_DATABASE="$DB_DATABASE" \
             migrate /migrations/tests/migrate.sh
       - name: Start API after successful migration
-        run: docker compose -f docker-compose.yml -f docker-compose.db-port.yml up -d --no-deps --build --wait --wait-timeout 120 api
+        run: docker compose -f docker-compose.yml -f docker-compose.db-port.yml up -d --no-deps --no-build --wait --wait-timeout 120 api
       - name: Test real MySQL transactions
         env:
           NODE_ENV: test
@@ -187,9 +276,9 @@ jobs:
             TLS_CERT_PATH="$cert_dir/server.crt" TLS_KEY_PATH="$cert_dir/server.key" \
               docker compose -f docker-compose.yml -f docker-compose.gateway.yml -f docker-compose.gateway-test.yml "$@"
           }
-          gateway_compose up -d --no-deps --build --force-recreate --wait --wait-timeout 120 api
+          gateway_compose up -d --no-deps --no-build --force-recreate --wait --wait-timeout 120 api
           gateway_compose up -d --no-deps --wait --wait-timeout 120 gateway
-          gateway_compose up --build --no-deps --abort-on-container-exit --exit-code-from gateway-tests gateway-tests
+          gateway_compose up --no-build --no-deps --abort-on-container-exit --exit-code-from gateway-tests gateway-tests
       - name: Show service diagnostics on failure
         if: failure()
         shell: bash
@@ -198,6 +287,24 @@ jobs:
           docker compose -f docker-compose.yml -f docker-compose.db-port.yml logs --no-color || true
           docker compose -f docker-compose.yml -f docker-compose.gateway.yml -f docker-compose.gateway-test.yml ps || true
           docker compose -f docker-compose.yml -f docker-compose.gateway.yml -f docker-compose.gateway-test.yml logs --no-color || true
+      - name: Collect failure artifacts
+        if: failure()
+        shell: bash
+        run: |
+          artifact_dir="$RUNNER_TEMP/backend-ci-failure"
+          mkdir -p "$artifact_dir"
+          if [ -d backend/coverage ]; then
+            cp -a backend/coverage "$artifact_dir/coverage"
+          fi
+          docker compose -f docker-compose.yml -f docker-compose.db-port.yml logs --no-color > "$artifact_dir/disposable-services.log" 2>&1 || true
+          docker compose -f docker-compose.yml -f docker-compose.gateway.yml -f docker-compose.gateway-test.yml logs --no-color > "$artifact_dir/gateway-services.log" 2>&1 || true
+      - name: Upload failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-ci-failure-${{ github.run_id }}
+          path: ${{ runner.temp }}/backend-ci-failure
+          if-no-files-found: warn
       - name: Stop gateway test services
         if: always()
         run: docker compose -f docker-compose.yml -f docker-compose.gateway.yml -f docker-compose.gateway-test.yml down --volumes --remove-orphans
