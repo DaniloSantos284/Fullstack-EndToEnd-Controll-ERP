@@ -148,6 +148,9 @@ for candidate in "$MYSQL_MIGRATIONS_DIR"/*.sql; do
             ;;
     esac
 
+    [ "${#stem}" -le 128 ] \
+        || die 'Migration identity must fit schema_migrations.version (at most 128 characters).'
+
     # Artifacts are copied now, before a database connection or advisory lock
     # is touched.  Every later read is from this private snapshot.
     cp "$candidate" "$snapshot_dir/$artifact_name"
@@ -325,16 +328,19 @@ verify_001_exact_legacy_shape() {
                       AND column_name = 'bar_code' AND data_type = 'varchar'
                       AND character_maximum_length = 100 AND is_nullable = 'YES'
                       AND column_default IS NULL)
+        -- The original fixture's TIMESTAMP DEFAULT declarations omit NOT NULL.
+        -- On the pinned server all three are nullable; 001 repairs NULL data.
+        -- Other timestamp layouts are not this supported legacy schema.
         AND EXISTS (SELECT 1 FROM information_schema.columns
                     WHERE table_schema = DATABASE() AND table_name = 'products'
                       AND column_name = 'created_at' AND data_type = 'timestamp'
-                      AND datetime_precision = 0 AND is_nullable = 'NO'
+                      AND datetime_precision = 0 AND is_nullable = 'YES'
                       AND REPLACE(LOWER(column_default), '()', '') = 'current_timestamp'
                       AND LOCATE('on update', LOWER(extra)) = 0)
         AND EXISTS (SELECT 1 FROM information_schema.columns
                     WHERE table_schema = DATABASE() AND table_name = 'products'
                       AND column_name = 'updated_at' AND data_type = 'timestamp'
-                      AND datetime_precision = 0 AND is_nullable = 'NO'
+                      AND datetime_precision = 0 AND is_nullable = 'YES'
                       AND REPLACE(LOWER(column_default), '()', '') = 'current_timestamp'
                       AND LOCATE('on update current_timestamp', LOWER(extra)) > 0)
         AND EXISTS (SELECT 1 FROM information_schema.columns
@@ -359,7 +365,7 @@ verify_001_exact_legacy_shape() {
         AND EXISTS (SELECT 1 FROM information_schema.columns
                     WHERE table_schema = DATABASE() AND table_name = 'stock_movements'
                       AND column_name = 'created_at' AND data_type = 'timestamp'
-                      AND datetime_precision = 0 AND is_nullable = 'NO'
+                      AND datetime_precision = 0 AND is_nullable = 'YES'
                       AND REPLACE(LOWER(column_default), '()', '') = 'current_timestamp'
                       AND LOCATE('on update', LOWER(extra)) = 0)
         AND (SELECT COUNT(DISTINCT index_name) FROM information_schema.statistics
@@ -392,7 +398,8 @@ verify_001_exact_legacy_shape() {
             WHERE rc.constraint_schema = DATABASE()
               AND rc.table_name = 'stock_movements'
               AND rc.constraint_name = 'fk_stock_movements_product'
-              AND rc.delete_rule = 'CASCADE' AND rc.update_rule = 'RESTRICT'
+              -- InnoDB treats omitted NO ACTION and explicit RESTRICT alike.
+              AND rc.delete_rule = 'CASCADE' AND rc.update_rule IN ('NO ACTION', 'RESTRICT')
               AND kcu.column_name = 'product_id'
               AND kcu.referenced_table_name = 'products'
               AND kcu.referenced_column_name = 'id'
@@ -619,7 +626,20 @@ apply_migration() {
     was_recorded=$2
     record_layout=$3
 
-    verify_migration_state "$verification_file"
+    # The immutable 002 final verifier references columns absent from legacy
+    # history. MySQL resolves those names before evaluating its CASE guard.
+    # Only this explicit bridge adapter may defer the first final verification;
+    # its legacy companion and mandatory post-DDL verification still run.
+    if [ "$apply_version" = 002 ] && [ "$migration_identity" = 002_schema_history_integrity ]; then
+        history_shape
+        case "$current_history_shape" in
+            legacy) verification_state=not-verified ;;
+            final) verify_migration_state "$verification_file" ;;
+            *) die 'Migration 002_schema_history_integrity requires the supported legacy or final history layout; refusing to continue.' ;;
+        esac
+    else
+        verify_migration_state "$verification_file"
+    fi
     if [ "$was_recorded" = yes ]; then
         if [ "$verification_state" != verified ]; then
             if [ "$apply_version" = 001 ]; then

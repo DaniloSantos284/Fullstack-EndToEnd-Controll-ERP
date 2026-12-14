@@ -4,6 +4,7 @@ on:
   push:
     branches: [main, develop]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,6 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
+      COMPOSE_PROJECT_NAME: sde-ci-${{ github.run_id }}-${{ github.run_attempt }}
       DB_ROOT_PASSWORD: ci-root-only
       DB_USER: stock_user
       DB_PASSWORD: ci-app-only
@@ -39,6 +41,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Prepare evidence directory
+        run: mkdir -p "$RUNNER_TEMP/backend-ci-evidence"
       - name: Check whitespace
         shell: bash
         env:
@@ -47,15 +51,40 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.sha }}
         run: |
+          printf 'event=%s\nref=%s\nsha=%s\nrun_id=%s\nrun_attempt=%s\n' \
+            "$EVENT_NAME" "$GITHUB_REF" "$HEAD_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
+            > "$RUNNER_TEMP/backend-ci-evidence/source-metadata.txt"
           if [ "$EVENT_NAME" = 'pull_request' ]; then
             base="$PR_BASE_SHA"
+          elif [ "$EVENT_NAME" = 'workflow_dispatch' ]; then
+            if ! git rev-parse --verify origin/develop >/dev/null 2>&1; then
+              echo '::error::workflow_dispatch immutable gate requires origin/develop'
+              exit 1
+            fi
+            base="$(git merge-base origin/develop "$HEAD_SHA")"
           else
             base="$PUSH_BEFORE"
           fi
+          printf 'base=%s\n' "$base" >> "$RUNNER_TEMP/backend-ci-evidence/source-metadata.txt"
           if [ -z "$base" ] || [ "$base" = '0000000000000000000000000000000000000000' ]; then
             base="$(git hash-object -t tree /dev/null)"
           fi
           git diff --check "$base" "$HEAD_SHA"
+          sh db/migrations/tests/check-immutable.sh "$base"
+      - name: Check database shell contracts without a server
+        shell: bash
+        run: |
+          sh -n db/provisioning/provision-application-users.sh
+          sh -n db/provisioning/tests/provision.sh
+          sh -n db/migrations/migrate.sh
+          sh -n db/migrations/tests/migrate.sh
+          sh -n db/migrations/tests/artifacts.sh
+          sh -n db/recovery/tests/restore.sh
+          sh db/bootstrap/tests/bootstrap.sh
+          sh db/provisioning/tests/preflight.sh
+          sh db/migrations/tests/preflight.sh
+          sh db/migrations/tests/check-immutable-test.sh
+          sh db/recovery/tests/preflight.sh
       - uses: pnpm/action-setup@v4
         with:
           version: 12.14.0
@@ -78,7 +107,13 @@ jobs:
       - name: Build immutable backend candidates
         run: docker buildx bake --load
       - name: Inspect backend candidate metadata
-        run: docker image inspect "$API_IMAGE" "$GATEWAY_TESTS_IMAGE"
+        shell: bash
+        run: |
+          {
+            printf 'sha=%s\nrun_id=%s\nrun_attempt=%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            docker image inspect --format '{{.Id}} {{json .RepoTags}} {{json .RepoDigests}}' "$API_IMAGE" "$GATEWAY_TESTS_IMAGE"
+            sha256sum backend/pnpm-lock.yaml docker-bake.hcl backend/Dockerfile db/init.sql db/migrations/*.sql
+          } | tee "$RUNNER_TEMP/backend-ci-evidence/build-metadata.txt"
       - name: Typecheck
         run: pnpm --dir backend test:typecheck
       - name: Test
@@ -119,80 +154,39 @@ jobs:
           docker compose -f docker-compose.yml -f docker-compose.gateway.yml -f docker-compose.gateway-test.yml config --quiet
       - name: Start disposable MySQL only
         run: docker compose -f docker-compose.yml -f docker-compose.db-port.yml up -d --wait --wait-timeout 120 db
-      - name: Verify application DB user cannot alter schema or migration history
+      - name: Test isolated provisioning, privileges, roles and rotation
         shell: bash
         run: |
-          permission_failures=0
-          if docker compose -f docker-compose.yml -f docker-compose.db-port.yml exec -T \
-            -e MYSQL_PWD="$DB_PASSWORD" db \
-            mysql --protocol=socket --user="$DB_USER" --database="$DB_DATABASE" \
-            --execute 'CREATE TABLE ci_application_user_ddl_probe (id INT);'; then
-            echo "::error::Application DB user unexpectedly created a table"
-            docker compose -f docker-compose.yml -f docker-compose.db-port.yml exec -T \
-              -e MYSQL_PWD="$DB_ROOT_PASSWORD" db \
-              mysql --protocol=socket --user=root --database="$DB_DATABASE" \
-              --execute 'DROP TABLE IF EXISTS ci_application_user_ddl_probe;' || true
-            permission_failures=1
-          fi
-          if docker compose -f docker-compose.yml -f docker-compose.db-port.yml exec -T \
-            -e MYSQL_PWD="$DB_PASSWORD" db \
-            mysql --protocol=socket --user="$DB_USER" --database="$DB_DATABASE" \
-            --execute "INSERT INTO schema_migrations (version, description, checksum, execution_ms) VALUES ('ci_forged_migration_history', 'CI forged migration history', REPEAT('0', 64), 0);"; then
-            echo "::error::Application DB user unexpectedly inserted migration history"
-            docker compose -f docker-compose.yml -f docker-compose.db-port.yml exec -T \
-              -e MYSQL_PWD="$DB_ROOT_PASSWORD" db \
-              mysql --protocol=socket --user=root --database="$DB_DATABASE" \
-              --execute "DELETE FROM schema_migrations WHERE version = 'ci_forged_migration_history';" || true
-            permission_failures=1
-          fi
-          if [ "$permission_failures" -ne 0 ]; then
-            exit 1
-          fi
-          echo "Application DB user DDL and migration-history writes were denied as expected"
-      - name: Verify provisioning rejects inherited application roles
-        shell: bash
-        run: |
-          probe_role='ci_application_inheritance_probe'
-          provision_log="$(mktemp)"
-          admin_mysql() {
-            docker compose -f docker-compose.yml -f docker-compose.db-port.yml exec -T \
-              -e MYSQL_PWD="$DB_ROOT_PASSWORD" db \
-              mysql --protocol=socket --user=root --database="$DB_DATABASE" "$@"
+          dc() {
+            docker compose -f docker-compose.yml -f docker-compose.db-port.yml "$@"
           }
-          cleanup_probe_role() {
-            admin_mysql --execute "SET DEFAULT ROLE NONE TO '$DB_USER'@'%';" || true
-            admin_mysql --execute "REVOKE '$probe_role' FROM '$DB_USER'@'%';" || true
-            admin_mysql --execute "DROP ROLE IF EXISTS '$probe_role';" || true
-            rm -f "$provision_log"
-          }
-          trap cleanup_probe_role EXIT
-          admin_mysql --execute "
-            DROP ROLE IF EXISTS '$probe_role';
-            CREATE ROLE '$probe_role';
-            GRANT CREATE ON \`$DB_DATABASE\`.* TO '$probe_role';
-            GRANT '$probe_role' TO '$DB_USER'@'%';
-            SET DEFAULT ROLE '$probe_role' TO '$DB_USER'@'%';
-          "
-          if docker compose -f docker-compose.yml -f docker-compose.db-port.yml run --rm --no-deps \
-            --entrypoint /bin/sh \
-            -v "$PWD/db/provisioning/provision-application-users.sh:/provisioning/provision-application-users.sh:ro" \
-            -e MYSQL_HOST=db \
-            -e MYSQL_PORT=3306 \
+          dc cp db/provisioning db:/tmp/sde-provisioning
+          dc cp db/init.sql db:/tmp/sde-provision-init.sql
+          dc exec -T \
+            -e MYSQL_HOST=127.0.0.1 -e MYSQL_PORT=3306 \
+            -e MYSQL_ADMIN_PROTOCOL=socket \
             -e MYSQL_ADMIN_USER=root \
             -e MYSQL_ADMIN_PASSWORD="$DB_ROOT_PASSWORD" \
-            -e DB_DATABASE="$DB_DATABASE" \
-            -e DB_USER="$DB_USER" \
-            -e DB_PASSWORD="$DB_PASSWORD" \
-            -e DB_MIGRATION_USER="$DB_MIGRATION_USER" \
-            -e DB_MIGRATION_PASSWORD="$DB_MIGRATION_PASSWORD" \
-            migrate /provisioning/provision-application-users.sh > "$provision_log" 2>&1; then
-            echo "::error::Provisioning unexpectedly accepted inherited application roles"
-            exit 1
-          fi
-          if ! grep -Eqi 'role.*inherit|inherit.*role' "$provision_log"; then
-            echo "::error::Provisioning did not report the role-inheritance rejection"
-            exit 1
-          fi
+            -e DB_DATABASE -e DB_USER -e DB_PASSWORD \
+            -e DB_MIGRATION_USER -e DB_MIGRATION_PASSWORD \
+            -e MYSQL_TEST_ALLOW_DESTRUCTIVE=1 \
+            -e MYSQL_TEST_INIT_FILE=/tmp/sde-provision-init.sql \
+            -e MYSQL_TEST_EVIDENCE_DIR=/tmp/sde-provision-evidence \
+            db sh /tmp/sde-provisioning/tests/provision.sh \
+            | tee "$RUNNER_TEMP/backend-ci-evidence/provisioning-step.log"
+      - name: Exercise isolated backup and restore
+        shell: bash
+        run: |
+          dc() {
+            docker compose -f docker-compose.yml -f docker-compose.db-port.yml "$@"
+          }
+          dc cp db/migrations db:/tmp/sde-restore-migrations
+          dc exec -T \
+            -e MYSQL_TEST_ALLOW_DESTRUCTIVE=1 \
+            -e MYSQL_TEST_MIGRATIONS_DIR=/tmp/sde-restore-migrations \
+            -e MYSQL_TEST_EVIDENCE_DIR=/tmp/sde-restore-evidence \
+            db sh < db/recovery/tests/restore.sh \
+            | tee "$RUNNER_TEMP/backend-ci-evidence/restore-step.log"
       - name: Load legacy schema and stock history
         shell: bash
         run: |
@@ -216,14 +210,16 @@ jobs:
       - name: Run inventory hardening migration
         shell: bash
         run: |
-          docker compose -f docker-compose.yml -f docker-compose.db-port.yml run --no-deps --rm migrate &
+          docker compose -f docker-compose.yml -f docker-compose.db-port.yml run --no-deps --rm migrate > "$RUNNER_TEMP/backend-ci-evidence/migration-first.log" 2>&1 &
           first_migration_pid=$!
-          docker compose -f docker-compose.yml -f docker-compose.db-port.yml run --no-deps --rm migrate &
+          docker compose -f docker-compose.yml -f docker-compose.db-port.yml run --no-deps --rm migrate > "$RUNNER_TEMP/backend-ci-evidence/migration-second.log" 2>&1 &
           second_migration_pid=$!
           first_migration_status=0
           second_migration_status=0
           wait "$first_migration_pid" || first_migration_status=$?
           wait "$second_migration_pid" || second_migration_status=$?
+          printf 'first_exit=%s\nsecond_exit=%s\n' "$first_migration_status" "$second_migration_status" \
+            | tee "$RUNNER_TEMP/backend-ci-evidence/migration-exits.txt"
           if [ "$first_migration_status" -ne 0 ] || [ "$second_migration_status" -ne 0 ]; then
             exit 1
           fi
@@ -247,6 +243,7 @@ jobs:
             --execute "SELECT quantity FROM products WHERE id = '00000000-0000-4000-8000-000000000001';")"
           test "$reconciled_quantity" = '7'
       - name: Test inventory migration script
+        shell: bash
         run: |
           docker compose -f docker-compose.yml -f docker-compose.db-port.yml run --rm --no-deps \
             --entrypoint /bin/sh \
@@ -255,15 +252,19 @@ jobs:
             -e MYSQL_TEST_USER="$DB_MIGRATION_USER" \
             -e MYSQL_TEST_PASSWORD="$DB_MIGRATION_PASSWORD" \
             -e MYSQL_TEST_DATABASE="$DB_DATABASE" \
-            migrate /migrations/tests/migrate.sh
+            -e MYSQL_TEST_ALLOW_DESTRUCTIVE=1 \
+            migrate /migrations/tests/migrate.sh \
+            2>&1 | tee "$RUNNER_TEMP/backend-ci-evidence/migration-suite.log"
       - name: Start API after successful migration
         run: docker compose -f docker-compose.yml -f docker-compose.db-port.yml up -d --no-deps --no-build --wait --wait-timeout 120 api
       - name: Test real MySQL transactions
-        env:
-          NODE_ENV: test
-          DB_HOST: 127.0.0.1
-          PORT_DB: '3307'
-        run: pnpm --dir backend test:integration
+        shell: bash
+        run: |
+          docker run --rm --pull=never --network "${COMPOSE_PROJECT_NAME}_internal" \
+            -e NODE_ENV=test -e DB_HOST=db -e PORT_DB=3306 \
+            -e DB_USER -e DB_PASSWORD -e DB_DATABASE \
+            "$GATEWAY_TESTS_IMAGE" pnpm test:integration \
+            2>&1 | tee "$RUNNER_TEMP/backend-ci-evidence/integration.log"
       - name: Test HTTPS Nginx gateway with ephemeral JWKS
         shell: bash
         run: |
@@ -278,32 +279,49 @@ jobs:
           }
           gateway_compose up -d --no-deps --no-build --force-recreate --wait --wait-timeout 120 api
           gateway_compose up -d --no-deps --wait --wait-timeout 120 gateway
-          gateway_compose up --no-build --no-deps --abort-on-container-exit --exit-code-from gateway-tests gateway-tests
-      - name: Show service diagnostics on failure
-        if: failure()
+          gateway_compose up --no-build --no-deps --abort-on-container-exit --exit-code-from gateway-tests gateway-tests \
+            2>&1 | tee "$RUNNER_TEMP/backend-ci-evidence/gateway.log"
+      - name: Collect sanitized evidence on success or failure
+        if: always()
         shell: bash
         run: |
-          docker compose -f docker-compose.yml -f docker-compose.db-port.yml ps || true
-          docker compose -f docker-compose.yml -f docker-compose.db-port.yml logs --no-color || true
-          docker compose -f docker-compose.yml -f docker-compose.gateway.yml -f docker-compose.gateway-test.yml ps || true
-          docker compose -f docker-compose.yml -f docker-compose.gateway.yml -f docker-compose.gateway-test.yml logs --no-color || true
-      - name: Collect failure artifacts
-        if: failure()
-        shell: bash
-        run: |
-          artifact_dir="$RUNNER_TEMP/backend-ci-failure"
+          artifact_dir="$RUNNER_TEMP/backend-ci-evidence"
           mkdir -p "$artifact_dir"
           if [ -d backend/coverage ]; then
             cp -a backend/coverage "$artifact_dir/coverage"
           fi
-          docker compose -f docker-compose.yml -f docker-compose.db-port.yml logs --no-color > "$artifact_dir/disposable-services.log" 2>&1 || true
-          docker compose -f docker-compose.yml -f docker-compose.gateway.yml -f docker-compose.gateway-test.yml logs --no-color > "$artifact_dir/gateway-services.log" 2>&1 || true
-      - name: Upload failure artifacts
-        if: failure()
+          docker compose -f docker-compose.yml -f docker-compose.db-port.yml cp \
+            db:/tmp/sde-provision-evidence "$artifact_dir/provisioning" || true
+          docker compose -f docker-compose.yml -f docker-compose.db-port.yml cp \
+            db:/tmp/sde-restore-evidence "$artifact_dir/restore" || true
+          docker compose -f docker-compose.yml -f docker-compose.db-port.yml ps -a > "$artifact_dir/services.txt" 2>&1 || true
+          # No compose config, image Config.Env, env dumps, SQL dumps or raw
+          # provisioning output. Redact known CI credentials from service logs.
+          docker compose -f docker-compose.yml -f docker-compose.gateway.yml -f docker-compose.gateway-test.yml \
+            logs --no-color > "$RUNNER_TEMP/backend-ci-services-private.log" 2>&1 || true
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"])
+          text = (root / "backend-ci-services-private.log").read_text(errors="replace")
+          for name in ("DB_ROOT_PASSWORD", "DB_PASSWORD", "DB_MIGRATION_PASSWORD"):
+              value = os.environ.get(name)
+              if value:
+                  text = text.replace(value, "[REDACTED]")
+          text = "\n".join(
+              "[credential-related log line withheld]" if any(
+                  marker in line.lower() for marker in ("identified by", "password=", "password:", "generated root password")
+              ) else line for line in text.splitlines()
+          ) + "\n"
+          (root / "backend-ci-evidence" / "services.log").write_text(text)
+          (root / "backend-ci-services-private.log").unlink()
+          PY
+      - name: Upload gate evidence
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: backend-ci-failure-${{ github.run_id }}
-          path: ${{ runner.temp }}/backend-ci-failure
+          name: backend-ci-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/backend-ci-evidence
           if-no-files-found: warn
       - name: Stop gateway test services
         if: always()

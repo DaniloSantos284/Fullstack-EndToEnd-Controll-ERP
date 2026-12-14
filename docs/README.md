@@ -9,11 +9,11 @@
 | Invariantes de estoque | [Domínio](domain/inventory.md) |
 | Schema e migração | [MySQL](data/mysql.md) |
 | Plano de migrations, privilégios e entrega reproduzível | [Rota 1](data/evolucao-segura-e-entrega-reprodutivel.md) |
-| Prompt de execução assistida da Rota 1 | [feat/safe-data-evolution](data/prompt-ia-feat-safe-data-evolution.md) |
+| Auditoria, backlog e guia de conclusão para agentes | [feat/safe-data-evolution](data/prompt-ia-feat-safe-data-evolution.md) |
 | Variáveis, containers e gateway | [Operação](operations/runtime.md) |
 | Instalação, banco, execução e testes do serviço | [README do backend](../backend/README.md) |
 | Estratégia e comandos da suíte de testes | [README dos testes](../backend/tests/README.md) |
-| Valores fictícios para Compose local e testes | [`.env.mock`](../.env.mock) |
+| Configuração privada e ambiente descartável de testes | [Operação](operations/runtime.md#configuração-de-testes-descartáveis) |
 | Registro histórico de hardening | [feat/api-hardening](feat-api-hardening-finalizacao.md) |
 | Visão futura do ERP | [Roadmap](roadmap.md) |
 

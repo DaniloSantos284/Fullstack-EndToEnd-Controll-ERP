@@ -1,7 +1,10 @@
 #!/bin/sh
 # Runs only during first initialization through /docker-entrypoint-initdb.d.
 # Account passwords are intentionally never printed.
+# The official entrypoint may source this non-executable file. Keep all shell
+# options, functions, and variables inside a subshell in either invocation mode.
 
+(
 set -eu
 LC_ALL=C
 export LC_ALL
@@ -85,6 +88,27 @@ if [ "$DB_USER" = "$DB_MIGRATION_USER" ]; then
     fail 'DB_USER and DB_MIGRATION_USER must be different accounts.'
 fi
 
+# Database-level GRANT treats underscores as wildcards unless partial_revokes
+# is enabled. Table-level grants and the connection's database stay literal.
+# Refuse unknown modes before making any account or privilege changes.
+if ! partial_revokes=$(bootstrap_mysql \
+    --batch \
+    --skip-column-names \
+    --execute 'SELECT @@GLOBAL.partial_revokes;'); then
+    fail 'Unable to inspect @@GLOBAL.partial_revokes. Resolve the root MySQL access issue before rerunning the bootstrap.'
+fi
+case "$partial_revokes" in
+    0)
+        migration_grant_database=$(printf '%s' "$MYSQL_DATABASE" | sed 's/_/\\_/g')
+        ;;
+    1)
+        migration_grant_database=$MYSQL_DATABASE
+        ;;
+    *)
+        fail 'Unable to interpret @@GLOBAL.partial_revokes; expected 0 or 1. No application account changes were made.'
+        ;;
+esac
+
 runtime_password=$(sql_escape_literal "$DB_PASSWORD")
 migration_password=$(sql_escape_literal "$DB_MIGRATION_PASSWORD")
 
@@ -108,17 +132,20 @@ case "$role_edge_count" in
         fail 'Unable to interpret mysql.role_edges. Resolve the MySQL role metadata issue before rerunning the bootstrap.'
         ;;
     *)
-        fail 'Roles are granted to an application account. Revoke every role from DB_USER and DB_MIGRATION_USER, then rerun the bootstrap.'
+        fail 'APPLICATION_ROLE_INHERITANCE_DENIED: Role inheritance is not allowed for application accounts. Revoke every role from DB_USER and DB_MIGRATION_USER, then rerun the bootstrap.'
         ;;
 esac
 
 bootstrap_mysql --database="$MYSQL_DATABASE" <<SQL
 ALTER USER '$DB_USER'@'%' IDENTIFIED BY '$runtime_password';
+ALTER USER '$DB_USER'@'%' DISCARD OLD PASSWORD;
 REVOKE ALL PRIVILEGES, GRANT OPTION FROM '$DB_USER'@'%';
 GRANT SELECT, INSERT, UPDATE, DELETE ON \`$MYSQL_DATABASE\`.products TO '$DB_USER'@'%';
 GRANT SELECT, INSERT, UPDATE, DELETE ON \`$MYSQL_DATABASE\`.stock_movements TO '$DB_USER'@'%';
 
 ALTER USER '$DB_MIGRATION_USER'@'%' IDENTIFIED BY '$migration_password';
+ALTER USER '$DB_MIGRATION_USER'@'%' DISCARD OLD PASSWORD;
 REVOKE ALL PRIVILEGES, GRANT OPTION FROM '$DB_MIGRATION_USER'@'%';
-GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, INDEX, REFERENCES, CREATE ROUTINE, ALTER ROUTINE, EXECUTE ON \`$MYSQL_DATABASE\`.* TO '$DB_MIGRATION_USER'@'%';
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, INDEX, REFERENCES, CREATE ROUTINE, ALTER ROUTINE, EXECUTE ON \`$migration_grant_database\`.* TO '$DB_MIGRATION_USER'@'%';
 SQL
+)

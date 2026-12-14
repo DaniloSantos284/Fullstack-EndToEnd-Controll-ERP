@@ -10,5 +10,6 @@
 - [`.github/workflows/backend-ci.yml`](.github/workflows/backend-ci.yml): build, tipos, Jest/Supertest, integração MySQL e whitespace.
 - [`.gitattributes`](.gitattributes): mantém o executor de migração com LF para Linux.
 - [`docs/`](docs/README.md): contratos, arquitetura, dados, operação e estado da branch.
+- [`Guia da branch feat/safe-data-evolution`](docs/data/prompt-ia-feat-safe-data-evolution.md): lacunas verificadas, tarefas para agentes e critérios de conclusão.
 
 Fluxo de um movimento: rota HTTP valida dados com Zod; controller chama o caso de uso; a porta do repositório é implementada com transação MySQL que bloqueia a linha do produto, verifica o saldo, atualiza `products.quantity` e grava `stock_movements`. Falhas esperadas são traduzidas pelo middleware de erros para um contrato JSON sem detalhes internos.

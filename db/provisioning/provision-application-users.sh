@@ -4,14 +4,17 @@
 # and DB_MIGRATION_PASSWORD. The admin must be able to CREATE/ALTER USER,
 # REVOKE/GRANT privileges, administer grants on DB_DATABASE, and SELECT from
 # mysql.role_edges. The database must already exist. No credential is
-# hard-coded or printed.
+# hard-coded or printed. MYSQL_ADMIN_PROTOCOL defaults to TCP; use socket
+# only when running inside db with its local administrative account.
 
 set -eu
+set +x
 LC_ALL=C
 export LC_ALL
 
 : "${MYSQL_HOST:=127.0.0.1}"
 : "${MYSQL_PORT:=3306}"
+: "${MYSQL_ADMIN_PROTOCOL:=TCP}"
 : "${MYSQL_ADMIN_USER:?MYSQL_ADMIN_USER must be set}"
 : "${MYSQL_ADMIN_PASSWORD:?MYSQL_ADMIN_PASSWORD must be set}"
 : "${DB_DATABASE:?DB_DATABASE must be set}"
@@ -86,10 +89,14 @@ sql_escape_literal() {
 }
 
 admin_mysql() {
-    MYSQL_PWD=$MYSQL_ADMIN_PASSWORD mysql \
-        --protocol=TCP \
-        --host="$MYSQL_HOST" \
-        --port="$MYSQL_PORT" \
+    # MySQL 9.7 rejects socket + a non-localhost --host with ERROR 2047.
+    # MYSQL_HOST/MYSQL_PORT describe TCP only; socket uses the local endpoint.
+    case "$MYSQL_ADMIN_PROTOCOL" in
+        TCP) set -- --host="$MYSQL_HOST" --port="$MYSQL_PORT" "$@" ;;
+        socket) set -- --host=localhost "$@" ;;
+    esac
+    MYSQL_PWD=$MYSQL_ADMIN_PASSWORD mysql --no-defaults \
+        --protocol="$MYSQL_ADMIN_PROTOCOL" \
         --user="$MYSQL_ADMIN_USER" \
         "$@"
 }
@@ -100,6 +107,10 @@ validate_account_name "$DB_MIGRATION_USER" DB_MIGRATION_USER
 validate_password "$DB_PASSWORD" DB_PASSWORD
 validate_password "$DB_MIGRATION_PASSWORD" DB_MIGRATION_PASSWORD
 validate_port "$MYSQL_PORT"
+case "$MYSQL_ADMIN_PROTOCOL" in
+    TCP|socket) ;;
+    *) fail 'MYSQL_ADMIN_PROTOCOL must be TCP or socket.' ;;
+esac
 
 if [ "$DB_USER" = "$DB_MIGRATION_USER" ]; then
     fail 'DB_USER and DB_MIGRATION_USER must be different accounts.'
@@ -112,6 +123,19 @@ database_exists=$(admin_mysql \
 if [ "$database_exists" != 1 ]; then
     fail 'DB_DATABASE does not exist; create the application database before provisioning accounts.'
 fi
+
+# With partial_revokes=OFF, schema-level GRANT interprets underscores as
+# wildcards even inside backticks. Table-level grants below are already literal.
+# With partial_revokes=ON, backslashes would become part of the literal name.
+if ! partial_revokes=$(admin_mysql --batch --skip-column-names \
+    --execute 'SELECT @@GLOBAL.partial_revokes;'); then
+    fail 'Unable to inspect @@GLOBAL.partial_revokes before granting schema privileges.'
+fi
+case "$partial_revokes" in
+    0) database_grant=$(printf '%s' "$DB_DATABASE" | sed 's/_/\\_/g') ;;
+    1) database_grant=$DB_DATABASE ;;
+    *) fail 'Unable to interpret @@GLOBAL.partial_revokes before granting schema privileges.' ;;
+esac
 
 runtime_password=$(sql_escape_literal "$DB_PASSWORD")
 migration_password=$(sql_escape_literal "$DB_MIGRATION_PASSWORD")
@@ -134,17 +158,19 @@ case "$role_edge_count" in
         fail 'Unable to interpret mysql.role_edges. Resolve the MySQL role metadata issue before rerunning provisioning.'
         ;;
     *)
-        fail 'Roles are granted to an application account. Revoke every role from DB_USER and DB_MIGRATION_USER, then rerun provisioning.'
+        fail 'APPLICATION_ROLE_INHERITANCE_DENIED: Revoke every role from DB_USER and DB_MIGRATION_USER, then rerun provisioning.'
         ;;
 esac
 
 admin_mysql <<SQL
 ALTER USER '$DB_USER'@'%' IDENTIFIED BY '$runtime_password';
+ALTER USER '$DB_USER'@'%' DISCARD OLD PASSWORD;
 REVOKE ALL PRIVILEGES, GRANT OPTION FROM '$DB_USER'@'%';
 GRANT SELECT, INSERT, UPDATE, DELETE ON \`$DB_DATABASE\`.products TO '$DB_USER'@'%';
 GRANT SELECT, INSERT, UPDATE, DELETE ON \`$DB_DATABASE\`.stock_movements TO '$DB_USER'@'%';
 
 ALTER USER '$DB_MIGRATION_USER'@'%' IDENTIFIED BY '$migration_password';
+ALTER USER '$DB_MIGRATION_USER'@'%' DISCARD OLD PASSWORD;
 REVOKE ALL PRIVILEGES, GRANT OPTION FROM '$DB_MIGRATION_USER'@'%';
-GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, INDEX, REFERENCES, CREATE ROUTINE, ALTER ROUTINE, EXECUTE ON \`$DB_DATABASE\`.* TO '$DB_MIGRATION_USER'@'%';
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, INDEX, REFERENCES, CREATE ROUTINE, ALTER ROUTINE, EXECUTE ON \`$database_grant\`.* TO '$DB_MIGRATION_USER'@'%';
 SQL
