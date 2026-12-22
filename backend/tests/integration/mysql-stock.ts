@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { createConnection, type RowDataPacket } from "mysql2/promise";
 import { AddStockEntryUseCase } from "../../src/application/use-cases/AddStockEntryUseCase";
 import { AddStockExitUseCase } from "../../src/application/use-cases/AddStockExitUseCase";
+import { env } from "../../src/config/env";
 import { Product } from "../../src/domain/entities/Product";
 import { StockMovement } from "../../src/domain/entities/StockMovement";
 import { ProductCategory } from "../../src/domain/enums/ProductCategory";
@@ -9,13 +11,76 @@ import { StockMovementType } from "../../src/domain/enums/StockMovementType";
 import { db } from "../../src/infra/db/mysql/connection";
 import { MySqlProductRepository } from "../../src/infra/db/mysql/repositories/MySqlProductRepository";
 import { MySqlStockMovementRepository } from "../../src/infra/db/mysql/repositories/MySqlStockMovementRepository";
-import type { RowDataPacket } from "mysql2/promise";
 
 type QuantityRow = RowDataPacket & { quantity: number };
 type CountRow = RowDataPacket & { total: number };
+type SqlModeRow = RowDataPacket & { sql_mode: string };
+type ProductNameRow = RowDataPacket & { id: string; name: string };
+
+async function verifyPreparedValuesWithNoBackslashEscapes(productName: string): Promise<void> {
+  // Never change a pooled session: this connection is closed even if an assertion fails.
+  const connection = await createConnection({
+    host: env.dbHost,
+    user: env.dbUser,
+    password: env.dbPassword,
+    database: env.dbName,
+    port: env.dbPort,
+    decimalNumbers: false,
+    charset: "utf8mb4",
+    timezone: "Z",
+  });
+  let transactionStarted = false;
+
+  try {
+    const [initialModes] = await connection.execute<SqlModeRow[]>(
+      "SELECT @@SESSION.sql_mode AS sql_mode",
+    );
+    assert.ok(initialModes[0]);
+    const modes = new Set(initialModes[0].sql_mode.split(",").filter(Boolean));
+    modes.add("NO_BACKSLASH_ESCAPES");
+    await connection.execute("SET SESSION sql_mode = ?", [[...modes].join(",")]);
+    const [activeModes] = await connection.execute<SqlModeRow[]>(
+      "SELECT @@SESSION.sql_mode AS sql_mode",
+    );
+    assert.ok(activeModes[0]?.sql_mode.split(",").includes("NO_BACKSLASH_ESCAPES"));
+
+    await connection.beginTransaction();
+    transactionStarted = true;
+    const fixtures = [
+      { id: randomUUID(), name: productName },
+      { id: randomUUID(), name: productName.replaceAll("\\", "") },
+    ] as const;
+    assert.notEqual(fixtures[0].name, fixtures[1].name);
+    for (const fixture of fixtures) {
+      // Match the application's execute/prepared-statement path, not text-query escaping.
+      await connection.execute(
+        "INSERT INTO products (id, name, quantity, price, category) VALUES (?, ?, ?, ?, ?)",
+        [fixture.id, fixture.name, 0, "0.10", ProductCategory.OTHER],
+      );
+    }
+    for (const fixture of fixtures) {
+      const [rows] = await connection.execute<ProductNameRow[]>(
+        "SELECT id, name FROM products WHERE id IN (?, ?) AND name = ?",
+        [fixtures[0].id, fixtures[1].id, fixture.name],
+      );
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0]?.id, fixture.id);
+      assert.equal(rows[0]?.name, fixture.name);
+    }
+  } finally {
+    try {
+      if (transactionStarted) {
+        await connection.rollback();
+      }
+    } finally {
+      await connection.end();
+    }
+  }
+}
 
 async function main(): Promise<void> {
   const productId = randomUUID();
+  const productName = String.raw`Integration's "quoted" product \ warehouse\north`;
   const products = new MySqlProductRepository();
   const movements = new MySqlStockMovementRepository();
   const entry = new AddStockEntryUseCase(movements);
@@ -24,7 +89,7 @@ async function main(): Promise<void> {
   try {
     await products.save(new Product({
       id: productId,
-      name: "Integration smoke product",
+      name: productName,
       price: 0.1,
       category: ProductCategory.OTHER,
     }));
@@ -72,11 +137,17 @@ async function main(): Promise<void> {
     assert.equal(afterRollback[0]?.quantity, 3);
 
     const saved = await products.findById(productId);
+    assert.equal(saved?.id, productId);
+    assert.equal(saved?.name, productName);
     assert.equal(saved?.priceCents, 10);
     const listed = await products.findPage({ page: 1, limit: 1 });
     assert.ok(listed.length >= 1 && listed.length <= 2);
 
-    process.stdout.write("MySQL integration: concurrency, rollback, pagination and price passed.\n");
+    await verifyPreparedValuesWithNoBackslashEscapes(productName);
+
+    process.stdout.write(
+      "MySQL integration: concurrency, rollback, pagination, price and prepared string values (including NO_BACKSLASH_ESCAPES) passed.\n",
+    );
   } finally {
     try {
       await db.execute("DELETE FROM products WHERE id = ?", [productId]);
