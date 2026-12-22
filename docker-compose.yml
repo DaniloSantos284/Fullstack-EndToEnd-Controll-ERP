@@ -1,17 +1,23 @@
 services:
   db:
-    image: mysql:9.7
+    image: mysql:9.7.4-oraclelinux9@sha256:df90258da46f6e7ff8574ff84f17618aba0765cac749928299c69fd4e7cb8ad8
     restart: unless-stopped
     environment:
       MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?Set DB_ROOT_PASSWORD in .env}
       MYSQL_DATABASE: ${DB_DATABASE:-stockdb}
-      MYSQL_USER: ${DB_USER:-stock_user}
-      MYSQL_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      # Application accounts are provisioned explicitly by the versioned init
+      # script below; do not set MYSQL_USER/MYSQL_PASSWORD here.
+      DB_USER: ${DB_USER:-stock_user}
+      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      DB_MIGRATION_USER: ${DB_MIGRATION_USER:-stock_migrator}
+      DB_MIGRATION_PASSWORD: ${DB_MIGRATION_PASSWORD:?Set DB_MIGRATION_PASSWORD in .env}
     volumes:
       - db_data:/var/lib/mysql
-      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      # Init files run in lexical order: tables must exist before table grants.
+      - ./db/init.sql:/docker-entrypoint-initdb.d/001-init.sql:ro
+      - ./db/bootstrap/001-provision-application-users.sh:/docker-entrypoint-initdb.d/002-provision-application-users.sh:ro
     healthcheck:
-      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_PASSWORD\" mysql --protocol=TCP -h 127.0.0.1 -u \"$$MYSQL_USER\" --database=\"$$MYSQL_DATABASE\" --execute='SELECT 1' >/dev/null"]
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$DB_PASSWORD\" mysql --protocol=TCP -h 127.0.0.1 -u \"$$DB_USER\" --database=\"$$MYSQL_DATABASE\" --execute='SELECT 1' >/dev/null"]
       interval: 10s
       timeout: 5s
       retries: 12
@@ -20,17 +26,18 @@ services:
       - internal
 
   migrate:
-    image: mysql:9.7
+    image: mysql:9.7.4-oraclelinux9@sha256:df90258da46f6e7ff8574ff84f17618aba0765cac749928299c69fd4e7cb8ad8
     restart: "no"
     environment:
       MYSQL_HOST: db
       MYSQL_PORT: 3306
       MYSQL_DATABASE: ${DB_DATABASE:-stockdb}
-      MYSQL_USER: ${DB_USER:-stock_user}
-      MYSQL_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      MYSQL_USER: ${DB_MIGRATION_USER:-stock_migrator}
+      MYSQL_PASSWORD: ${DB_MIGRATION_PASSWORD:?Set DB_MIGRATION_PASSWORD in .env}
       MYSQL_MIGRATION_LOCK_TIMEOUT: ${MYSQL_MIGRATION_LOCK_TIMEOUT:-120}
     volumes:
       - ./db/migrations:/migrations:ro
+      - ./db/init.sql:/init.sql:ro
     entrypoint: ["/bin/sh", "/migrations/migrate.sh"]
     depends_on:
       db:
@@ -39,7 +46,10 @@ services:
       - internal
 
   api:
-    build: ./backend
+    image: ${API_IMAGE:-stock-api:local}
+    build:
+      context: ./backend
+      target: runtime
     restart: unless-stopped
     environment:
       NODE_ENV: production

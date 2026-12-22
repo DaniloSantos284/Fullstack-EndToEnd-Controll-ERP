@@ -13,6 +13,7 @@ services:
       FRONTEND_ORIGIN: https://app.gateway.test
 
   gateway-tests:
+    image: ${GATEWAY_TESTS_IMAGE:-stock-gateway-tests:local}
     build:
       context: ./backend
       target: build
