@@ -30,11 +30,18 @@ CREATE TABLE IF NOT EXISTS stock_movements (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 CREATE TABLE IF NOT EXISTS schema_migrations (
-    version VARCHAR(64) NOT NULL,
+    version VARCHAR(128) NOT NULL,
+    description VARCHAR(255) NOT NULL,
+    checksum CHAR(64) NOT NULL,
     applied_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    execution_ms INT UNSIGNED NOT NULL,
     PRIMARY KEY (version)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-INSERT INTO schema_migrations (version)
-VALUES ('001_harden_inventory')
-ON DUPLICATE KEY UPDATE version = '001_harden_inventory';
+-- The 002 checksum is calculated from db/migrations/002_schema_history_integrity.sql
+-- when that artifact changes, and is the same value enforced by migrate.sh.
+-- This initializer is for an empty volume only, so these rows are immutable.
+INSERT INTO schema_migrations (version, description, checksum, applied_at, execution_ms)
+VALUES
+    ('001_harden_inventory', 'harden inventory', 'fdb74b83bf531be6ad0e49d15a31c39c7a0cf68e41dcbc48aae7ea4677a5e89f', CURRENT_TIMESTAMP(3), 0),
+    ('002_schema_history_integrity', 'schema history integrity', '38c56418208f41c1db08b306188e2bb22c6aa099280a2d130f86f0ae8a6663c7', CURRENT_TIMESTAMP(3), 0);
