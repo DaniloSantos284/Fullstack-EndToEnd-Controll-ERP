@@ -23,7 +23,18 @@ seu verificador final: layout legado exige o companion legado; layout final
 exige o verificador real, inclusive no recovery. Isso evita consultar colunas
 ainda inexistentes, sem ignorar erros de SQL ou dispensar pós-verificação.
 
-Não há dados reais persistentes a migrar nesta branch. Em qualquer volume relevante, siga o [runbook de backup e recuperação](../operations/schema-recovery.md) antes da janela de DDL. Não use `docker compose down --volumes` fora de ambiente descartável.
+O core de workspace/membership ainda não possui persistência MySQL; isso não
+significa que volumes existentes de inventário estejam vazios. Em qualquer
+volume relevante, siga o [runbook de backup e recuperação](../operations/schema-recovery.md)
+antes da janela de DDL. Não use `docker compose down --volumes` fora de ambiente descartável.
+
+Ao atualizar um volume criado antes da separação runtime/migrator, execute
+o [provisioning administrativo](../operations/runtime.md#variáveis-da-api)
+após o backup e antes de iniciar `migrate` e API com o Compose novo.
+Os scripts de initdb não são executados novamente em volumes existentes:
+definir `DB_MIGRATION_USER`/`DB_MIGRATION_PASSWORD` no ambiente não cria a
+conta no servidor. Preserve as credenciais do healthcheck até concluir a
+rotação e recrie os processos conforme o procedimento operacional.
 
 ## Acesso da aplicação
 

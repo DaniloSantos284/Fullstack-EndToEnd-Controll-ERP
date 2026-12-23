@@ -2,9 +2,12 @@
 
 ## 1. Título e status
 
-**Título:** Identidade pessoal, workspaces, memberships e autorização do MVP  
-**Status:** **Proposed — awaiting review**  
-**Data do rascunho:** 18/11/2026  
+**Título:** Identidade pessoal, workspaces, memberships e autorização do MVP
+
+**Status:** **Proposed — awaiting review**
+
+**Data do rascunho:** 18/11/2026
+
 **Branch sugerida:** `docs/saas-tenancy-authz-adr` — existência não verificada.
 
 Este documento registra o rascunho apresentado após revisão estática do projeto. As recomendações aguardam aprovação do líder técnico. Não constitui schema definitivo, contrato final de endpoints ou evidência de implementação.

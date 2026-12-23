@@ -21,6 +21,11 @@ resultados e gates pendentes.
   privado, criptografia/retenção conforme política, nunca artefato público.
 - Só restaure em **projeto e volume novos**. Não conecte uma imagem anterior
   a volume 9.7. Overlays 8.x não certificam upgrade entre majors.
+- Em upgrade de volume anterior à separação runtime/migrator, faça o backup
+  antes do [provisioning administrativo](runtime.md#variáveis-da-api).
+  Initdb não roda novamente: o ambiente novo não cria a conta migrator em
+  volume existente. Provisione as contas antes de iniciar `migrate`/API,
+  seguindo a sequência de rotação, healthcheck e recriação de pools do runbook.
 
 ## Backup de um projeto existente
 

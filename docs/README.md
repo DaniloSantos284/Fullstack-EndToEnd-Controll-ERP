@@ -10,6 +10,8 @@
 | Schema e migração | [MySQL](data/mysql.md) |
 | Plano de migrations, privilégios e entrega reproduzível | [Rota 1](data/evolucao-segura-e-entrega-reprodutivel.md) |
 | Auditoria, backlog e guia de conclusão para agentes | [feat/safe-data-evolution](data/prompt-ia-feat-safe-data-evolution.md) |
+| Compatibilidade do core membership após merge de develop | [Relatório de integração](workspace-membership-safe-data-integration-report.md) |
+| Parecer independente, procedência e evidências da integração | [Revisão final](workspace-membership-safe-data-integration-review.md) |
 | Variáveis, containers e gateway | [Operação](operations/runtime.md) |
 | Instalação, banco, execução e testes do serviço | [README do backend](../backend/README.md) |
 | Estratégia e comandos da suíte de testes | [README dos testes](../backend/tests/README.md) |
